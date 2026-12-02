@@ -13,6 +13,10 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 COPY app ./app
 
+# Session state lives on a volume mounted by docker-compose (or `-v`).
+ENV STATE_DIR=/data/sessions
+VOLUME /data/sessions
+
 EXPOSE 8000
 
 HEALTHCHECK --interval=10s --timeout=3s --start-period=5s --retries=3 \

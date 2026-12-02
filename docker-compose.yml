@@ -11,6 +11,10 @@ services:
       OPENBLAS_NUM_THREADS: "1"
       OMP_NUM_THREADS: "1"
       MKL_NUM_THREADS: "1"
+      # One durable record per session; survives container recreation.
+      STATE_DIR: /data/sessions
+    volumes:
+      - sessions-data:/data/sessions
     healthcheck:
       test:
         - CMD
@@ -22,3 +26,6 @@ services:
       retries: 3
       start_period: 5s
     restart: unless-stopped
+
+volumes:
+  sessions-data:

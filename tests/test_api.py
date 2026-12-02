@@ -1,11 +1,12 @@
 import asyncio
+import shutil
 
 import httpx
 import numpy as np
 import pytest
 
 from app.decoder import decode_whole
-from app.main import SESSIONS, app
+from app.main import SESSIONS, STORE, app
 
 from .test_model import speech_like, tone
 
@@ -37,12 +38,14 @@ class SyncClient:
 @pytest.fixture()
 def client():
     SESSIONS.clear()
+    shutil.rmtree(STORE.root, ignore_errors=True)
     c = SyncClient()
     try:
         yield c
     finally:
         c.close()
         SESSIONS.clear()
+        shutil.rmtree(STORE.root, ignore_errors=True)
 
 
 def post_chunk(client, session_id, frames, seq, final=False):

@@ -37,6 +37,35 @@ Rules:
 * Finished sessions are kept for 10 minutes so the final snapshot stays
   readable, then swept; `DELETE` removes one immediately.
 
+### Restart resumption
+
+Every commit is written to a persistent data volume (`STATE_DIR`,
+`/data/sessions` in Docker) as **one** atomically replaced JSON record per
+session (`<session_id>/session.json`). That record contains the decoding
+progress *and* the receipt of the committed block -- `next_seq`, accumulated
+`text`, counters, the CTC context (`last_label`), the retained PCM tail (at
+most 4 frames), and the last receipt. They are published together (fsync +
+rename) or not at all. Full audio is never stored.
+
+* After a restart (including `docker compose down` / `up --build`) the service
+  reloads every session. The client keeps the **same session id** and continues
+  with `GET /sessions/{id}`'s `next_seq`; the concatenated subtitle is identical
+  to an uninterrupted stream.
+* The most recent committed block may be re-sent **byte-for-byte** (same PCM,
+  same `final` flag). The API returns the original receipt verbatim with
+  `"replayed": true` and does **not** run inference or append state. This also
+  applies to a `final=true` block.
+* Same `seq` but different PCM or a different `final` flag -> **409**
+  `CommitConflict` (with `expected_final` / `received_final`); nothing changes.
+  Other wrong `seq` values keep the old 409 `SequenceMismatch` behaviour.
+* If the record cannot be written (full disk, permission error), the request
+  returns **503** `CommitFailed`; progress, text and counters stay at the
+  previous commit, `GET` shows the old `next_seq`, the last receipt still
+  replays, and retrying the same block after the disk recovers succeeds.
+* `DELETE` removes both the in-memory session and its record. The 10-minute
+  sweep for finished sessions removes both as well (expiry survives restarts
+  because the finish time is stored).
+
 Bodies over 8 MiB (~4.3 min of audio) are rejected; split them into more blocks.
 
 ### Reported counters
@@ -71,7 +100,7 @@ character, not two.
 ## Run
 
 ```bash
-docker compose up --build        # service on http://localhost:8000
+docker compose up --build        # service on http://localhost:8000, volume sessions-data
 python demo/stream_demo.py       # streamed vs one-shot comparison
 ```
 
@@ -79,7 +108,7 @@ Or locally:
 
 ```bash
 pip install -r requirements-dev.txt
-uvicorn app.main:app --port 8000
+STATE_DIR=/tmp/ctc-state uvicorn app.main:app --port 8000
 python -m pytest
 ```
 
@@ -109,6 +138,36 @@ curl -s -X POST --data-binary '' \
 `blockN.pcm` is raw int16 PCM; generate one with
 `python -c "..."` or slice a WAV with `ffmpeg -f s16le -ar 16000 -ac 1`.
 
+### Restart / resume demo
+
+Two runnable demos drive a real restart between phases:
+
+```bash
+# 1. create a session, commit blocks 0..2, replay the last block, try a conflict
+WORK_DIR=/tmp/rd ./demo/restart_demo.sh before
+# 2. recreate/restart the container; the volume keeps the state
+docker compose down && docker compose up --build -d
+# 3. same session id, continue; compared with a one-shot decode
+WORK_DIR=/tmp/rd ./demo/restart_demo.sh after
+```
+
+`python demo/restart_demo.py --phase before|after` does the same with a Python
+client and also exercises the lost-receipt replay and both conflict kinds.
+
+Minimal curl version of the key step:
+
+```bash
+SID=$(curl -s -X POST localhost:8000/sessions | python3 -c \
+  'import json,sys;print(json.load(sys.stdin)["session_id"])')
+curl -s -X POST --data-binary @block0.pcm \
+  "localhost:8000/sessions/$SID/chunks?seq=0&final=false"
+# ---- recreate the container, keep the same $SID ----
+curl -s localhost:8000/sessions/$SID          # next_seq is back at 1
+curl -s -X POST --data-binary @block0.pcm \
+  "localhost:8000/sessions/$SID/chunks?seq=0&final=false"
+# {"...","replayed":true,...}  original receipt, no inference
+```
+
 ## Tests
 
 `python -m pytest` covers: chunked vs whole-recording equality over random and
@@ -116,3 +175,11 @@ fixed chunk sizes (including single-frame blocks), duplicate labels on a
 steady tone across every boundary, final tail flush, constant session state
 over long recordings, counter accounting, and the HTTP contract (wrong seq,
 bad payload, chunks after final, prefix-monotonic text).
+
+`tests/test_resume.py` adds restart/resumption coverage: a resumed session's
+subtitle equals the uninterrupted one, a restart between every block, only the
+retained tail is stored, lost-receipt replay without inference (including the
+final block), PCM/final conflicts, a simulated write failure (503, unchanged
+progress, successful retry), corrupt/tampered records not being restored,
+expiry of finished sessions across a restart, and session deletion removing
+disk state.

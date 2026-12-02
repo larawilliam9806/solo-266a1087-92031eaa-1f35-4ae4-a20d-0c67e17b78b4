@@ -15,10 +15,22 @@ Transport contract
 * Every reply contains only the characters that became confirmable with this
   chunk (``new_text``) plus the accumulated ``text``.  Confirmed text is
   never rewritten, so earlier replies always remain a prefix of later ones.
+
+Durability / resumption
+-----------------------
+Every commit is written to ``STATE_DIR`` as one atomically replaced record
+holding the progress *and* the receipt of the committed block.  On startup
+the service reloads every session from that directory, so a client keeps its
+session id across a restart and continues with ``next_seq``.  Re-sending the
+most recently committed block (same ``seq``, same PCM bytes, same ``final``)
+returns the original receipt without running inference.  A different body or
+final flag at that ``seq`` is a 409 conflict.  ``GET``/next uploads always
+follow the persisted progress: a failed write commits nothing.
 """
 
 from __future__ import annotations
 
+import logging
 import time
 import uuid
 from contextlib import asynccontextmanager
@@ -35,25 +47,59 @@ from .config import (
     MODEL_ID,
     RETAINED_FRAMES,
     SAMPLE_RATE,
+    STATE_DIR,
     VOCAB,
 )
 from .session import (
     BadPayload,
+    CommitConflict,
+    CommitFailed,
     SessionError,
     SessionNotFound,
     SequenceMismatch,
     StreamingSession,
 )
+from .store import SessionStore
+
+logger = logging.getLogger(__name__)
 
 # Finished sessions are kept briefly so a client can read the final snapshot,
-# then swept.  This bounds memory in a long-running process.
+# then swept.  This bounds memory in a long-running process and on disk.
 FINISHED_SESSION_TTL_S = 10 * 60
 _last_sweep = 0.0
 
 SESSIONS: dict[str, StreamingSession] = {}
+STORE = SessionStore(STATE_DIR)
+# Persistence is on unless STATE_DIR is explicitly empty.
+USE_STORE = bool(STATE_DIR)
+
+
+def _sessions_store() -> SessionStore | None:
+    return STORE if USE_STORE else None
+
+
+def _load_sessions(store: SessionStore) -> dict[str, StreamingSession]:
+    """Rebuild the in-memory registry from the persistent volume."""
+    if not USE_STORE:
+        return {}
+    loaded: dict[str, StreamingSession] = {}
+    for record in store.load_all():
+        try:
+            session = StreamingSession.from_record(record, store=store)
+        except ValueError as exc:
+            logger.warning("not restoring session: %s", exc)
+            continue
+        loaded[session.session_id] = session
+    return loaded
 
 
 def sweep_finished(now: float) -> None:
+    """Drop finished sessions older than the TTL, in memory and on disk.
+
+    ``now`` is monotonic seconds, matching ``session.finished_at``; restored
+    sessions already translate their persisted wall-clock finish time into
+    that clock domain.
+    """
     global _last_sweep
     if now - _last_sweep < 60:
         return
@@ -61,18 +107,34 @@ def sweep_finished(now: float) -> None:
     for session_id, session in list(SESSIONS.items()):
         if session.done and now - session.finished_at > FINISHED_SESSION_TTL_S:
             SESSIONS.pop(session_id, None)
+            if not USE_STORE:
+                continue
+            try:
+                STORE.delete(session_id)
+            except OSError as exc:
+                logger.warning(
+                    "could not remove expired session %s from disk: %s",
+                    session_id,
+                    exc,
+                )
 
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     SESSIONS.clear()
+    if USE_STORE:
+        SESSIONS.update(_load_sessions(STORE))
+        if SESSIONS:
+            logger.info(
+                "restored %d session(s) from %s", len(SESSIONS), STATE_DIR
+            )
     yield
     SESSIONS.clear()
 
 
 app = FastAPI(
     title="Streaming CTC subtitle service",
-    version="1.0.0",
+    version="1.1.0",
     lifespan=lifespan,
 )
 
@@ -102,6 +164,7 @@ class ChunkReply(BaseModel):
     frames_reused: int
     frames_scored: int
     retained_frames: int
+    replayed: bool = False
 
 
 @app.exception_handler(SessionError)
@@ -110,12 +173,21 @@ async def session_error_handler(_: Request, exc: SessionError) -> JSONResponse:
     if isinstance(exc, SequenceMismatch):
         payload["expected_seq"] = exc.expected
         payload["received_seq"] = exc.received
+    if isinstance(exc, CommitConflict):
+        payload["seq"] = exc.seq
+        payload["expected_final"] = exc.expected_final
+        payload["received_final"] = exc.final
     return JSONResponse(status_code=exc.status_code, content=payload)
 
 
 @app.get("/health")
 def health() -> dict:
-    return {"status": "ok", "model_id": MODEL_ID, "sessions": len(SESSIONS)}
+    return {
+        "status": "ok",
+        "model_id": MODEL_ID,
+        "sessions": len(SESSIONS),
+        "state_dir": STATE_DIR,
+    }
 
 
 @app.get("/")
@@ -127,6 +199,7 @@ def index() -> dict:
         "frame_bytes": FRAME_BYTES,
         "context_frames_each_side": CONTEXT_FRAMES,
         "retained_frames_max": RETAINED_FRAMES,
+        "state_dir": STATE_DIR,
         "vocab": VOCAB,
         "endpoints": [
             "POST /sessions",
@@ -141,7 +214,17 @@ def index() -> dict:
 def create_session() -> SessionCreated:
     sweep_finished(time.monotonic())
     session_id = uuid.uuid4().hex
-    SESSIONS[session_id] = StreamingSession(session_id=session_id)
+    session = StreamingSession(session_id=session_id, store=_sessions_store())
+    # Persist the id immediately so a restart before the first block still
+    # lets the client resume the same session.
+    if USE_STORE:
+        try:
+            STORE.write(session.persisted_record())
+        except OSError as exc:
+            raise CommitFailed(
+                f"could not persist new session {session_id}: {exc}"
+            ) from exc
+    SESSIONS[session_id] = session
     return SessionCreated(
         session_id=session_id,
         next_seq=0,
@@ -164,8 +247,22 @@ def get_session(session_id: str) -> dict:
 
 @app.delete("/sessions/{session_id}", status_code=204)
 def delete_session(session_id: str) -> Response:
-    if SESSIONS.pop(session_id, None) is None:
+    session = SESSIONS.get(session_id)
+    if session is None:
         raise SessionNotFound(f"unknown session {session_id}")
+    # Remove the durable record first: if that fails, the session is still
+    # present both in memory and on disk, never half-deleted.
+    if USE_STORE:
+        try:
+            STORE.delete(session_id)
+        except OSError as exc:
+            logger.error(
+                "could not delete session %s from disk: %s", session_id, exc
+            )
+            raise CommitFailed(
+                f"could not delete session {session_id} from disk: {exc}"
+            ) from exc
+    SESSIONS.pop(session_id, None)
     return Response(status_code=204)
 
 
@@ -206,4 +303,5 @@ async def submit_chunk(
         frames_reused=result.frames_reused,
         frames_scored=result.frames_scored,
         retained_frames=result.retained_frames_after,
+        replayed=result.replayed,
     )

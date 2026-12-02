@@ -1,5 +1,7 @@
 """Fixed, deterministic audio / model geometry shared by every code path."""
 
+import os
+
 SAMPLE_RATE = 16_000
 FRAME_SAMPLES = 320  # 20 ms
 FRAME_BYTES = FRAME_SAMPLES * 2  # signed 16-bit little-endian, mono
@@ -31,3 +33,10 @@ MAX_BLOCK_BYTES = 8 * 1024 * 1024
 # pending tail (CONTEXT_FRAMES) plus its left context (CONTEXT_FRAMES) is kept
 # as raw PCM, so session context stays constant for the whole recording.
 RETAINED_FRAMES = 2 * CONTEXT_FRAMES
+
+# Directory (on a persistent volume in Docker) holding one commit record per
+# session.  Set `STATE_DIR=""` to disable persistence (in-memory sessions only,
+# e.g. for the original streaming tests).  Without it, a restart loses all
+# sessions; with it, clients resume the same session id from the block they
+# were about to send.
+STATE_DIR = os.environ.get("STATE_DIR", "/data/sessions")
